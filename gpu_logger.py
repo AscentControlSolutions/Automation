@@ -146,6 +146,7 @@ def _expire_current_if_needed():
 def queue_submit(owner, priority="automated", ttl=1800):
     """Submit a job to the GPU queue. Returns (status_code, response_dict).
     Deduplicates by owner -- if already queued or current, returns existing state."""
+    global _current_job
     pri_level = PRIORITY_LEVELS.get(priority, 1)
     needs_teardown = False
     promoted = False
@@ -201,9 +202,9 @@ def queue_submit(owner, priority="automated", ttl=1800):
                 "position": pos,
             }
 
-    # Teardown outside the lock (network calls)
+    # Teardown in background so HTTP response isn't blocked
     if needs_teardown:
-        _do_teardown()
+        threading.Thread(target=_do_teardown, daemon=True).start()
 
     if promoted:
         return 200, {
@@ -255,41 +256,45 @@ def queue_cancel(owner):
     global _current_job
     needs_teardown = False
     promoted_owner = None
+    result = None
 
     with _lock:
         # Cancel current job
         if _current_job and _current_job["owner"] == owner:
             print(f"[Queue] {owner} released GPU")
             _current_job = None
-            # Promote next
+            # Promote next or teardown if queue is empty
             promoted = _promote_next()
             if promoted:
-                needs_teardown = True
                 promoted_owner = promoted["owner"]
-            return 200, {
+            needs_teardown = True  # teardown whether promoting or going idle
+            result = (200, {
                 "status": "released",
                 "message": f"{owner} released GPU",
                 "next": promoted_owner,
-            }
+            })
+        else:
+            # Remove from queue
+            for i, entry in enumerate(_queue):
+                if entry["owner"] == owner:
+                    _queue.pop(i)
+                    print(f"[Queue] {owner} removed from queue (was position {i + 1})")
+                    result = (200, {
+                        "status": "removed",
+                        "message": f"{owner} removed from queue",
+                    })
+                    break
+            if result is None:
+                result = (200, {
+                    "status": "not_found",
+                    "message": f"{owner} was not in queue",
+                })
 
-        # Remove from queue
-        for i, entry in enumerate(_queue):
-            if entry["owner"] == owner:
-                _queue.pop(i)
-                print(f"[Queue] {owner} removed from queue (was position {i + 1})")
-                return 200, {
-                    "status": "removed",
-                    "message": f"{owner} removed from queue",
-                }
-
-        return 200, {
-            "status": "not_found",
-            "message": f"{owner} was not in queue",
-        }
-
-    # Teardown for promoted job (unreachable due to early return, but kept for safety)
+    # Teardown in background so HTTP response isn't blocked
     if needs_teardown:
-        _do_teardown()
+        threading.Thread(target=_do_teardown, daemon=True).start()
+
+    return result
 
 
 def queue_status():
@@ -552,8 +557,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             priority = body.get("priority", "automated")
             ttl = body.get("ttl", 1800)
-            code, resp = queue_submit(owner, priority, ttl)
-            self._json_response(resp, code)
+            try:
+                code, resp = queue_submit(owner, priority, ttl)
+                self._json_response(resp, code)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self._json_response({"error": str(e)}, 500)
 
         elif path == "/api/gpu/queue/cancel":
             body = self._read_body()
@@ -561,8 +571,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not owner:
                 self._json_response({"error": "owner required"}, 400)
                 return
-            code, resp = queue_cancel(owner)
-            self._json_response(resp, code)
+            try:
+                code, resp = queue_cancel(owner)
+                self._json_response(resp, code)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                self._json_response({"error": str(e)}, 500)
 
         # Legacy endpoints -- map to queue equivalents
         elif path == "/api/gpu/lock/acquire":
