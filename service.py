@@ -144,8 +144,8 @@ async def transcribe(
     mic_user = meta.get("user", "unknown")
     log.info(f"Processing meeting: {meta.get('title', '?')} (user: {mic_user})")
 
-    # Free VRAM by unloading any Ollama models before loading WhisperX
-    ollama_unload_all()
+    # Note: VRAM teardown is handled centrally by gpu_logger lock broker.
+    # The broker unloads Ollama + meeting-processor models before granting the lock.
 
     results = {
         "mic_transcript": None,
