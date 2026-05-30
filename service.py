@@ -25,6 +25,7 @@ import logging
 from pathlib import Path
 from datetime import datetime
 
+import requests as _requests
 import torch
 import numpy as np
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -43,7 +44,27 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 app = FastAPI(title="Meeting Processor", version="0.1.0")
 
-# ── Global model holders (loaded on first request) ───────────
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+
+
+def ollama_unload_all():
+    """Unload all Ollama models from VRAM to free space for transcription."""
+    try:
+        resp = _requests.get(f"{OLLAMA_URL}/api/ps", timeout=5)
+        models = resp.json().get("models", [])
+        for m in models:
+            name = m.get("name", "")
+            if name:
+                log.info(f"Unloading Ollama model: {name}")
+                _requests.post(f"{OLLAMA_URL}/api/generate",
+                               json={"model": name, "keep_alive": 0}, timeout=10)
+        if models:
+            log.info(f"Unloaded {len(models)} Ollama model(s)")
+    except Exception as e:
+        log.warning(f"Ollama unload failed (may not be running): {e}")
+
+
+# -- Global model holders (loaded on first request) -----------
 _whisperx_model = None
 _diarize_pipeline = None
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -122,6 +143,9 @@ async def transcribe(
     meta = json.loads(metadata)
     mic_user = meta.get("user", "unknown")
     log.info(f"Processing meeting: {meta.get('title', '?')} (user: {mic_user})")
+
+    # Free VRAM by unloading any Ollama models before loading WhisperX
+    ollama_unload_all()
 
     results = {
         "mic_transcript": None,
