@@ -174,9 +174,8 @@ def queue_submit(owner, priority="automated", ttl=1800):
                     "position": i + 1,
                 }
 
-        # GPU is free -- become current immediately
+        # GPU is free -- become current immediately (no teardown; idle janitor handles stale models)
         if _current_job is None and len(_queue) == 0:
-            needs_teardown = True
             entry = _make_entry(owner, priority, ttl)
             entry["started_at"] = entry["submitted_at"]
             _current_job = entry
@@ -201,10 +200,6 @@ def queue_submit(owner, priority="automated", ttl=1800):
                 "message": f"{owner} added to queue at position {pos}",
                 "position": pos,
             }
-
-    # Teardown in background so HTTP response isn't blocked
-    if needs_teardown:
-        threading.Thread(target=_do_teardown, daemon=True).start()
 
     if promoted:
         return 200, {
@@ -261,13 +256,16 @@ def queue_cancel(owner):
     with _lock:
         # Cancel current job
         if _current_job and _current_job["owner"] == owner:
-            print(f"[Queue] {owner} released GPU")
+            prev_owner = _current_job["owner"]
+            print(f"[Queue] {prev_owner} released GPU")
             _current_job = None
-            # Promote next or teardown if queue is empty
+            # Promote next -- only teardown if switching to a different consumer
             promoted = _promote_next()
             if promoted:
                 promoted_owner = promoted["owner"]
-            needs_teardown = True  # teardown whether promoting or going idle
+                if promoted_owner != prev_owner:
+                    needs_teardown = True  # different consumer, clear VRAM
+            # If queue is empty, skip teardown -- idle janitor handles it after 5 min
             result = (200, {
                 "status": "released",
                 "message": f"{owner} released GPU",
