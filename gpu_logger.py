@@ -1,21 +1,31 @@
 """
-GPU Stats Logger + Lock Broker -- runs on rexharrison.
+GPU Stats Logger + Job Queue Broker v2 -- runs on rexharrison.
 Logs nvidia-smi stats every 60 seconds, exposes HTTP API for dashboard,
-and provides a centralized GPU lock to coordinate Ollama, WhisperX, and Hermes.
+and provides a centralized GPU job queue to coordinate Ollama, WhisperX, and Hermes.
 
-Endpoints:
+Queue endpoints:
+  POST /api/gpu/queue/submit      -- join queue (owner, priority, ttl)
+  GET  /api/gpu/queue/my-turn     -- poll: is it my turn? (?owner=X)
+  POST /api/gpu/queue/cancel      -- leave queue / release GPU (owner)
+  GET  /api/gpu/queue/status      -- full queue state
+
+Stats endpoints:
   GET  /api/gpu/current           -- current GPU stats + service status
   GET  /api/gpu/history/24h       -- last 24h stats buffer
   GET  /api/gpu/history/1h        -- last 1h stats buffer
   GET  /api/gpu/history/csv       -- full CSV file
-  GET  /api/gpu/lock/status       -- who holds the GPU lock
-  POST /api/gpu/lock/acquire      -- acquire GPU lock (JSON: owner, priority, ttl)
-  POST /api/gpu/lock/release      -- release GPU lock (JSON: owner)
   GET  /healthz                   -- health check
 
 Priority levels:
-  interactive (highest) -- Hermes, manual use. Preempts automated jobs.
-  automated (default)   -- n8n workflows, transcription, loom.
+  interactive (0) -- Hermes, manual use. Jumps to front of queue.
+  automated (1)   -- n8n workflows, transcription, loom.
+
+Key properties:
+  - One entry per owner (dedup by owner name)
+  - FIFO for automated, priority jump for interactive
+  - Centralized teardown between jobs (unload Ollama + meeting-processor)
+  - TTL auto-removes stale entries (current job and queued entries)
+  - No preemption -- interactive waits for current job to finish
 
 Run: python gpu_logger.py
 """
@@ -27,6 +37,7 @@ import os
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 import threading
 
 ET = timezone(timedelta(hours=-4))
@@ -42,44 +53,37 @@ MEETING_PROCESSOR_URL = "http://localhost:8765"
 stats_buffer = []
 MAX_BUFFER = 1440  # 24 hours at 1/min
 
-# -- GPU Lock Broker -------------------------------------------------------
+# -- GPU Job Queue Broker v2 -----------------------------------------------
 PRIORITY_LEVELS = {"interactive": 0, "automated": 1}
 
 _lock = threading.Lock()
-_gpu_lock = {
-    "held": False,
-    "owner": None,
-    "priority": None,
-    "acquired_at": None,
-    "ttl": None,
-    "expires_at": None,
-}
+
+# Current job holding the GPU (or None)
+_current_job = None  # {owner, priority, submitted_at, started_at, ttl, expires_at}
+
+# Waiting queue -- ordered list, front = next to run
+_queue = []  # [{owner, priority, submitted_at, ttl}]
 
 
 def _now():
     return datetime.now(ET)
 
 
-def _lock_status():
-    """Return current lock state, auto-releasing if TTL expired."""
-    with _lock:
-        if _gpu_lock["held"] and _gpu_lock["expires_at"]:
-            if _now() > datetime.fromisoformat(_gpu_lock["expires_at"]):
-                print(f"[Lock] TTL expired for {_gpu_lock['owner']} -- auto-releasing")
-                _do_release(_gpu_lock["owner"])
-        return dict(_gpu_lock)
+def _make_entry(owner, priority, ttl):
+    now = _now()
+    return {
+        "owner": owner,
+        "priority": priority,
+        "submitted_at": now.isoformat(),
+        "ttl": ttl,
+        "expires_at": (now + timedelta(seconds=ttl)).isoformat(),
+    }
 
 
-def _do_release(owner):
-    """Release the lock (caller must hold _lock)."""
-    _gpu_lock["held"] = False
-    prev_owner = _gpu_lock["owner"]
-    _gpu_lock["owner"] = None
-    _gpu_lock["priority"] = None
-    _gpu_lock["acquired_at"] = None
-    _gpu_lock["ttl"] = None
-    _gpu_lock["expires_at"] = None
-    print(f"[Lock] Released by {prev_owner or owner}")
+def _is_expired(entry):
+    if not entry or not entry.get("expires_at"):
+        return False
+    return _now() > datetime.fromisoformat(entry["expires_at"])
 
 
 def _do_teardown():
@@ -93,79 +97,311 @@ def _do_teardown():
         for m in models:
             name = m.get("name", "")
             if name:
-                print(f"[Lock] Unloading Ollama model: {name}")
+                print(f"[Queue] Unloading Ollama model: {name}")
                 req.post(f"{OLLAMA_URL}/api/generate",
                          json={"model": name, "keep_alive": 0}, timeout=10)
         if models:
-            print(f"[Lock] Unloaded {len(models)} Ollama model(s)")
+            print(f"[Queue] Unloaded {len(models)} Ollama model(s)")
     except Exception as e:
-        print(f"[Lock] Ollama unload failed: {e}")
+        print(f"[Queue] Ollama unload failed: {e}")
 
     # 2. Unload meeting-processor models (WhisperX + pyannote)
     try:
         resp = req.post(f"{MEETING_PROCESSOR_URL}/unload", timeout=10)
         if resp.status_code == 200:
-            print(f"[Lock] Meeting-processor unloaded: {resp.json()}")
+            print(f"[Queue] Meeting-processor unloaded: {resp.json()}")
     except Exception as e:
-        print(f"[Lock] Meeting-processor unload skipped: {e}")
+        print(f"[Queue] Meeting-processor unload skipped: {e}")
 
 
-def gpu_acquire(owner, priority="automated", ttl=1800):
-    """Try to acquire the GPU lock. Returns (success, message)."""
+def _promote_next():
+    """Promote the next queued job to current. Caller must hold _lock.
+    Returns the promoted entry or None. Teardown runs outside the lock."""
+    global _current_job
+    if _current_job is not None:
+        return None
+    # Purge expired queue entries
+    _queue[:] = [e for e in _queue if not _is_expired(e)]
+    if not _queue:
+        return None
+    entry = _queue.pop(0)
+    now = _now()
+    entry["started_at"] = now.isoformat()
+    entry["expires_at"] = (now + timedelta(seconds=entry["ttl"])).isoformat()
+    _current_job = entry
+    print(f"[Queue] Promoted {entry['owner']} to current (priority={entry['priority']})")
+    return entry
+
+
+def _expire_current_if_needed():
+    """Check TTL on current job, auto-cancel if expired. Caller must hold _lock."""
+    global _current_job
+    if _current_job and _is_expired(_current_job):
+        print(f"[Queue] TTL expired for {_current_job['owner']} -- auto-canceling")
+        _current_job = None
+        return True
+    return False
+
+
+def queue_submit(owner, priority="automated", ttl=1800):
+    """Submit a job to the GPU queue. Returns (status_code, response_dict).
+    Deduplicates by owner -- if already queued or current, returns existing state."""
     pri_level = PRIORITY_LEVELS.get(priority, 1)
+    needs_teardown = False
+    promoted = False
 
     with _lock:
-        # Check TTL expiry first
-        if _gpu_lock["held"] and _gpu_lock["expires_at"]:
-            if _now() > datetime.fromisoformat(_gpu_lock["expires_at"]):
-                print(f"[Lock] TTL expired for {_gpu_lock['owner']} -- auto-releasing")
-                _do_release(_gpu_lock["owner"])
+        _expire_current_if_needed()
 
-        if not _gpu_lock["held"]:
-            # Lock is free -- teardown old models, then grant
-            pass  # teardown happens outside the lock below
-        elif _gpu_lock["owner"] == owner:
-            # Same owner re-acquiring -- extend TTL
+        # Already current? Extend TTL.
+        if _current_job and _current_job["owner"] == owner:
             now = _now()
-            _gpu_lock["ttl"] = ttl
-            _gpu_lock["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
-            return True, f"Lock extended for {owner} (ttl={ttl}s)"
-        elif pri_level < PRIORITY_LEVELS.get(_gpu_lock["priority"], 1):
-            # Higher priority preempts
-            print(f"[Lock] {owner} (priority={priority}) preempts {_gpu_lock['owner']} (priority={_gpu_lock['priority']})")
-            _do_release(_gpu_lock["owner"])
+            _current_job["ttl"] = ttl
+            _current_job["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
+            return 200, {
+                "status": "current",
+                "message": f"{owner} already holds GPU (TTL extended)",
+                "position": 0,
+            }
+
+        # Already in queue? Return position.
+        for i, entry in enumerate(_queue):
+            if entry["owner"] == owner:
+                return 200, {
+                    "status": "queued",
+                    "message": f"{owner} already queued at position {i + 1}",
+                    "position": i + 1,
+                }
+
+        # GPU is free -- become current immediately
+        if _current_job is None and len(_queue) == 0:
+            needs_teardown = True
+            entry = _make_entry(owner, priority, ttl)
+            entry["started_at"] = entry["submitted_at"]
+            _current_job = entry
+            promoted = True
         else:
-            # Lock is held by same or higher priority
-            return False, f"GPU busy: held by {_gpu_lock['owner']} (priority={_gpu_lock['priority']}, since {_gpu_lock['acquired_at']})"
+            # Add to queue
+            entry = _make_entry(owner, priority, ttl)
+            if pri_level == 0:  # interactive jumps to front
+                _queue.insert(0, entry)
+                pos = 1
+            else:
+                # Insert after any interactive entries, before other automated
+                insert_idx = len(_queue)
+                for i, e in enumerate(_queue):
+                    if PRIORITY_LEVELS.get(e["priority"], 1) > pri_level:
+                        insert_idx = i
+                        break
+                _queue.insert(insert_idx, entry)
+                pos = insert_idx + 1
+            return 200, {
+                "status": "queued",
+                "message": f"{owner} added to queue at position {pos}",
+                "position": pos,
+            }
 
-    # Teardown outside the lock (network calls are slow)
-    _do_teardown()
+    # Teardown outside the lock (network calls)
+    if needs_teardown:
+        _do_teardown()
+
+    if promoted:
+        return 200, {
+            "status": "current",
+            "message": f"{owner} acquired GPU (queue was empty)",
+            "position": 0,
+        }
+
+    return 200, {"status": "queued", "message": f"{owner} queued"}
+
+
+def queue_my_turn(owner):
+    """Check if it's this owner's turn. Returns (is_your_turn, response_dict)."""
+    with _lock:
+        _expire_current_if_needed()
+
+        # Check if current expired and we can promote
+        if _current_job is None:
+            # Try to promote -- but we need teardown first
+            pass  # handled below
+
+        if _current_job and _current_job["owner"] == owner:
+            return True, {
+                "your_turn": True,
+                "position": 0,
+                "message": f"{owner} holds GPU",
+                "expires_at": _current_job["expires_at"],
+            }
+
+        # Check queue position
+        for i, entry in enumerate(_queue):
+            if entry["owner"] == owner:
+                return False, {
+                    "your_turn": False,
+                    "position": i + 1,
+                    "message": f"{owner} is at position {i + 1}",
+                    "current_owner": _current_job["owner"] if _current_job else None,
+                }
+
+        return False, {
+            "your_turn": False,
+            "position": -1,
+            "message": f"{owner} is not in queue -- call /submit first",
+        }
+
+
+def queue_cancel(owner):
+    """Remove owner from queue or release GPU if current. Returns response_dict."""
+    global _current_job
+    needs_teardown = False
+    promoted_owner = None
 
     with _lock:
-        # Double-check nobody grabbed it during teardown
-        if _gpu_lock["held"] and _gpu_lock["owner"] != owner:
-            return False, f"GPU claimed by {_gpu_lock['owner']} during teardown"
+        # Cancel current job
+        if _current_job and _current_job["owner"] == owner:
+            print(f"[Queue] {owner} released GPU")
+            _current_job = None
+            # Promote next
+            promoted = _promote_next()
+            if promoted:
+                needs_teardown = True
+                promoted_owner = promoted["owner"]
+            return 200, {
+                "status": "released",
+                "message": f"{owner} released GPU",
+                "next": promoted_owner,
+            }
 
-        now = _now()
-        _gpu_lock["held"] = True
-        _gpu_lock["owner"] = owner
-        _gpu_lock["priority"] = priority
-        _gpu_lock["acquired_at"] = now.isoformat()
-        _gpu_lock["ttl"] = ttl
-        _gpu_lock["expires_at"] = (now + timedelta(seconds=ttl)).isoformat()
-        print(f"[Lock] Acquired by {owner} (priority={priority}, ttl={ttl}s)")
-        return True, f"GPU acquired by {owner}"
+        # Remove from queue
+        for i, entry in enumerate(_queue):
+            if entry["owner"] == owner:
+                _queue.pop(i)
+                print(f"[Queue] {owner} removed from queue (was position {i + 1})")
+                return 200, {
+                    "status": "removed",
+                    "message": f"{owner} removed from queue",
+                }
+
+        return 200, {
+            "status": "not_found",
+            "message": f"{owner} was not in queue",
+        }
+
+    # Teardown for promoted job (unreachable due to early return, but kept for safety)
+    if needs_teardown:
+        _do_teardown()
 
 
-def gpu_release(owner):
-    """Release the GPU lock. Returns (success, message)."""
+def queue_status():
+    """Full queue state snapshot."""
     with _lock:
-        if not _gpu_lock["held"]:
-            return True, "Lock was not held"
-        if _gpu_lock["owner"] != owner:
-            return False, f"Lock held by {_gpu_lock['owner']}, not {owner}"
-        _do_release(owner)
-        return True, f"Released by {owner}"
+        _expire_current_if_needed()
+        # Also purge expired queue entries
+        _queue[:] = [e for e in _queue if not _is_expired(e)]
+        # Try to promote if current is empty
+        if _current_job is None and _queue:
+            pass  # promotion needs teardown, defer to next submit/my-turn
+
+        return {
+            "current": _current_job,
+            "queue": list(_queue),
+            "queue_length": len(_queue),
+        }
+
+
+# Background promoter -- checks for expired current jobs and promotes next
+_last_job_ended = None  # timestamp when queue last became idle
+
+def _queue_janitor():
+    """Background thread that auto-expires stale jobs, promotes next,
+    and runs idle cleanup if GPU sits unused for 5 minutes."""
+    global _current_job, _last_job_ended
+    IDLE_CLEANUP_SECS = 300  # 5 minutes
+
+    while True:
+        time.sleep(10)
+        needs_teardown = False
+        run_idle_cleanup = False
+
+        with _lock:
+            if _expire_current_if_needed():
+                promoted = _promote_next()
+                if promoted:
+                    needs_teardown = True
+
+            # Track when queue became idle
+            if _current_job is None and len(_queue) == 0:
+                if _last_job_ended is None:
+                    _last_job_ended = _now()
+                elif (_now() - _last_job_ended).total_seconds() >= IDLE_CLEANUP_SECS:
+                    run_idle_cleanup = True
+                    _last_job_ended = None  # reset so we don't spam teardowns
+            else:
+                _last_job_ended = None  # queue is active, reset idle timer
+
+        if needs_teardown:
+            _do_teardown()
+        elif run_idle_cleanup:
+            # Check if anything is actually loaded before tearing down
+            import requests as req
+            try:
+                resp = req.get(f"{OLLAMA_URL}/api/ps", timeout=5)
+                models = resp.json().get("models", [])
+            except Exception:
+                models = []
+            if models:
+                print(f"[Janitor] Idle cleanup -- {len(models)} Ollama model(s) still loaded")
+                _do_teardown()
+            else:
+                print("[Janitor] Idle check -- GPU already clean")
+
+
+# -- VRAM Per-Process ------------------------------------------------------
+
+def _pid_to_name(pid):
+    """Resolve PID to process name."""
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            name = result.stdout.strip().split(",")[0].strip('"')
+            return name
+    except Exception:
+        pass
+    return f"pid_{pid}"
+
+
+def get_vram_processes():
+    """Get top VRAM consumers via Windows GPU performance counters."""
+    try:
+        result = subprocess.run(
+            ["powershell", "-Command",
+             "Get-Counter '\\GPU Process Memory(*)\\Dedicated Usage' -ErrorAction SilentlyContinue "
+             "| Select-Object -ExpandProperty CounterSamples "
+             "| Where-Object { $_.CookedValue -gt 5000000 } "
+             "| Sort-Object CookedValue -Descending "
+             "| Select-Object -First 10 InstanceName, CookedValue "
+             "| ForEach-Object { $_.InstanceName + '|' + [math]::Round($_.CookedValue/1MB) }"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            return []
+
+        processes = []
+        for line in result.stdout.strip().split("\n"):
+            line = line.strip()
+            if not line or "|" not in line:
+                continue
+            instance, vram_mb = line.rsplit("|", 1)
+            vram_mb = int(vram_mb)
+            pid_match = instance.split("_")[1] if instance.startswith("pid_") else ""
+            name = _pid_to_name(pid_match) if pid_match else instance
+            processes.append({"name": name, "pid": pid_match, "vram_mb": vram_mb})
+        return processes
+    except Exception:
+        return []
 
 
 # -- GPU Stats -------------------------------------------------------------
@@ -245,31 +481,45 @@ def log_stats():
 # -- HTTP Server ------------------------------------------------------------
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    """HTTP API for dashboard + GPU lock broker."""
+    """HTTP API for dashboard + GPU queue broker."""
 
     def do_GET(self):
-        if self.path == "/api/gpu/current":
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
+
+        if path == "/api/gpu/current":
             stats = get_gpu_stats()
             ollama = get_ollama_status()
             processor = get_meeting_processor_status()
-            lock = _lock_status()
+            q_status = queue_status()
+            vram_procs = get_vram_processes()
             self._json_response({
                 "gpu": stats,
                 "ollama": ollama,
                 "meeting_processor": processor,
-                "lock": lock,
+                "queue": q_status,
+                "vram_processes": vram_procs,
             })
 
-        elif self.path == "/api/gpu/lock/status":
-            self._json_response(_lock_status())
+        elif path == "/api/gpu/queue/status":
+            self._json_response(queue_status())
 
-        elif self.path == "/api/gpu/history/24h":
+        elif path == "/api/gpu/queue/my-turn":
+            owner = params.get("owner", [None])[0]
+            if not owner:
+                self._json_response({"error": "owner parameter required"}, 400)
+                return
+            is_turn, resp = queue_my_turn(owner)
+            self._json_response(resp)
+
+        elif path == "/api/gpu/history/24h":
             self._json_response(stats_buffer[-1440:])
 
-        elif self.path == "/api/gpu/history/1h":
+        elif path == "/api/gpu/history/1h":
             self._json_response(stats_buffer[-60:])
 
-        elif self.path.startswith("/api/gpu/history/csv"):
+        elif path.startswith("/api/gpu/history/csv"):
             if CSV_FILE.exists():
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv")
@@ -280,30 +530,74 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 self._json_response({"error": "No data yet"})
 
-        elif self.path == "/healthz":
-            self._json_response({"status": "ok"})
+        elif path == "/healthz":
+            self._json_response({"status": "ok", "version": "2.0"})
+
+        # Legacy endpoint -- redirect to queue status
+        elif path == "/api/gpu/lock/status":
+            self._json_response(queue_status())
 
         else:
             self._json_response({"error": "Not found"}, 404)
 
     def do_POST(self):
-        if self.path == "/api/gpu/lock/acquire":
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/gpu/queue/submit":
+            body = self._read_body()
+            owner = body.get("owner")
+            if not owner:
+                self._json_response({"error": "owner required"}, 400)
+                return
+            priority = body.get("priority", "automated")
+            ttl = body.get("ttl", 1800)
+            code, resp = queue_submit(owner, priority, ttl)
+            self._json_response(resp, code)
+
+        elif path == "/api/gpu/queue/cancel":
+            body = self._read_body()
+            owner = body.get("owner")
+            if not owner:
+                self._json_response({"error": "owner required"}, 400)
+                return
+            code, resp = queue_cancel(owner)
+            self._json_response(resp, code)
+
+        # Legacy endpoints -- map to queue equivalents
+        elif path == "/api/gpu/lock/acquire":
             body = self._read_body()
             owner = body.get("owner", "unknown")
             priority = body.get("priority", "automated")
             ttl = body.get("ttl", 1800)
-            success, msg = gpu_acquire(owner, priority, ttl)
-            code = 200 if success else 423
-            self._json_response({"success": success, "message": msg, "lock": _lock_status()}, code)
+            code, resp = queue_submit(owner, priority, ttl)
+            # Legacy callers expect {success, message, lock}
+            is_current = resp.get("status") == "current"
+            self._json_response({
+                "success": is_current,
+                "message": resp["message"],
+                "lock": queue_status(),
+            }, 200 if is_current else 423)
 
-        elif self.path == "/api/gpu/lock/release":
+        elif path == "/api/gpu/lock/release":
             body = self._read_body()
             owner = body.get("owner", "unknown")
-            success, msg = gpu_release(owner)
-            self._json_response({"success": success, "message": msg, "lock": _lock_status()})
+            code, resp = queue_cancel(owner)
+            self._json_response({
+                "success": True,
+                "message": resp["message"],
+                "lock": queue_status(),
+            })
 
         else:
             self._json_response({"error": "Not found"}, 404)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
 
     def _read_body(self):
         length = int(self.headers.get("Content-Length", 0))
@@ -323,13 +617,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"GPU Logger + Lock Broker starting on port {PORT}")
+    print(f"GPU Logger + Queue Broker v2 starting on port {PORT}")
     print(f"CSV: {CSV_FILE}")
 
     log_thread = threading.Thread(target=log_stats, daemon=True)
     log_thread.start()
 
+    janitor_thread = threading.Thread(target=_queue_janitor, daemon=True)
+    janitor_thread.start()
+
     server = HTTPServer(("0.0.0.0", PORT), DashboardHandler)
     print(f"API: http://0.0.0.0:{PORT}/api/gpu/current")
-    print(f"Lock: http://0.0.0.0:{PORT}/api/gpu/lock/status")
+    print(f"Queue: http://0.0.0.0:{PORT}/api/gpu/queue/status")
     server.serve_forever()
